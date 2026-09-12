@@ -34,6 +34,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 #include <omp.h>
 #include <mutex>
+#include <memory>
 #include <math.h>
 #include <thread>
 #include <fstream>
@@ -119,7 +120,9 @@ PointCloudXYZI::Ptr _featsArray;
 pcl::VoxelGrid<PointType> downSizeFilterSurf;
 pcl::VoxelGrid<PointType> downSizeFilterMap;
 
-KD_TREE<PointType> ikdtree;
+// The tree owns a background rebuild thread.  Keep it session-scoped so stopping
+// FAST-LIO joins that thread instead of leaving it alive until the .so unloads.
+std::unique_ptr<KD_TREE<PointType>> ikdtree;
 bool locmode = false;
 bool showmap = false;
 std::string pcdmap = "";
@@ -148,6 +151,9 @@ geometry_msgs::PoseStamped msg_body_pose;
 
 shared_ptr<Preprocess> p_pre(new Preprocess());
 shared_ptr<ImuProcess> p_imu(new ImuProcess());
+
+int scan_wait_num = 0;
+int path_publish_counter = 0;
 
 void SigHandle(int sig)
 {
@@ -233,7 +239,7 @@ void RGBpointBodyLidarToIMU(PointType const * const pi, PointType * const po)
 void points_cache_collect()
 {
     PointVector points_history;
-    ikdtree.acquire_removed_points(points_history);
+    ikdtree->acquire_removed_points(points_history);
     // for (int i = 0; i < points_history.size(); i++) _featsArray->push_back(points_history[i]);
 }
 
@@ -282,7 +288,7 @@ void lasermap_fov_segment()
     LocalMap_Points = New_LocalMap_Points;
     points_cache_collect();
     double delete_begin = omp_get_wtime();
-    if(cub_needrm.size() > 0) kdtree_delete_counter = ikdtree.Delete_Point_Boxes(cub_needrm);
+    if(cub_needrm.size() > 0) kdtree_delete_counter = ikdtree->Delete_Point_Boxes(cub_needrm);
     kdtree_delete_time = omp_get_wtime() - delete_begin;
 }
 
@@ -477,8 +483,8 @@ void map_incremental()
     }
 
     double st_time = omp_get_wtime();
-    add_point_size = ikdtree.Add_Points(PointToAdd, true);
-    ikdtree.Add_Points(PointNoNeedDownsample, false); 
+    add_point_size = ikdtree->Add_Points(PointToAdd, true);
+    ikdtree->Add_Points(PointNoNeedDownsample, false);
     add_point_size = PointToAdd.size() + PointNoNeedDownsample.size();
     kdtree_incremental_time = omp_get_wtime() - st_time;
 }
@@ -496,7 +502,7 @@ void load_pcd_map() {
     {
         PointToAdd.push_back(map->points[i]);
     }
-    ikdtree.Build(PointToAdd);
+    ikdtree->Build(PointToAdd);
     ROS_INFO("Load pcd map of %zu points downsampled from %zu from %s.", 
             PointToAdd.size(), map->points.size(), pcdmap.c_str());
 }
@@ -542,7 +548,6 @@ void publish_frame_world(const ros::Publisher & pubLaserCloudFull)
         }
         *pcl_wait_save += *laserCloudWorld;
 
-        static int scan_wait_num = 0;
         scan_wait_num ++;
         if (pcl_wait_save->size() > 0 && pcd_save_interval > 0  && scan_wait_num >= pcd_save_interval)
         {
@@ -664,9 +669,8 @@ void publish_path(const ros::Publisher pubPath)
     msg_body_pose.header.frame_id = "camera_init";
 
     /*** if path is too large, the rvis will crash ***/
-    static int jjj = 0;
-    jjj++;
-    if (jjj % 10 == 0) 
+    path_publish_counter++;
+    if (path_publish_counter % 10 == 0)
     {
         path.poses.push_back(msg_body_pose);
         pubPath.publish(path);
@@ -705,7 +709,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         if (ekfom_data.converge)
         {
             /** Find the closest surfaces in the map **/
-            ikdtree.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
+            ikdtree->Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
             point_selected_surf[i] = points_near.size() < NUM_MATCH_POINTS ? false : pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5 ? false : true;
         }
 
@@ -793,6 +797,68 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
 namespace fastlio {
 LaserMapping::LaserMapping(ros::NodeHandle &nh) {
+    // laserMapping.cpp originates from a standalone ROS process and therefore
+    // stores most state in file globals.  Android starts it repeatedly in one
+    // process, so explicitly create a clean session here.
+    {
+        lock_guard<mutex> lock(mtx_buffer);
+        lidar_buffer.clear();
+        imu_buffer.clear();
+        time_buffer.clear();
+    }
+    flg_first_scan = true;
+    flg_exit = false;
+    flg_EKF_inited = false;
+    lidar_pushed = false;
+    last_timestamp_lidar = 0.0;
+    last_timestamp_imu = -1.0;
+    Localmap_Initialized = false;
+    lidar_end_time = 0.0;
+    first_lidar_time = 0.0;
+    total_distance = 0.0;
+    total_residual = 0.0;
+    res_mean_last = 0.05;
+    effct_feat_num = 0;
+    time_log_counter = 0;
+    scan_count = 0;
+    publish_count = 0;
+    iterCount = 0;
+    feats_down_size = 0;
+    laserCloudValidNum = 0;
+    pcd_index = 0;
+    scan_wait_num = 0;
+    path_publish_counter = 0;
+    kdtree_incremental_time = 0.0;
+    kdtree_search_time = 0.0;
+    kdtree_delete_time = 0.0;
+    match_time = 0.0;
+    solve_time = 0.0;
+    solve_const_H_time = 0.0;
+    kdtree_size_st = 0;
+    kdtree_size_end = 0;
+    add_point_size = 0;
+    kdtree_delete_counter = 0;
+    root_dir = ROOT_DIR;
+    pointSearchInd_surf.clear();
+    cub_needrm.clear();
+    Nearest_Points.clear();
+    path = nav_msgs::Path();
+    odomAftMapped = nav_msgs::Odometry();
+    msg_body_pose = geometry_msgs::PoseStamped();
+    Measures = MeasureGroup();
+    featsFromMap.reset(new PointCloudXYZI());
+    feats_undistort.reset(new PointCloudXYZI());
+    feats_down_body.reset(new PointCloudXYZI());
+    feats_down_world.reset(new PointCloudXYZI());
+    normvec.reset(new PointCloudXYZI(100000, 1));
+    laserCloudOri.reset(new PointCloudXYZI(100000, 1));
+    corr_normvect.reset(new PointCloudXYZI(100000, 1));
+    pcl_wait_pub.reset(new PointCloudXYZI(500000, 1));
+    pcl_wait_save.reset(new PointCloudXYZI());
+    p_pre.reset(new Preprocess());
+    p_imu.reset(new ImuProcess());
+    ikdtree.reset(new KD_TREE<PointType>());
+
     nh.param<bool>("publish/path_en",path_en, true);
     nh.param<bool>("publish/scan_publish_en",scan_pub_en, true);
     nh.param<bool>("publish/dense_publish_en",dense_pub_en, true);
@@ -883,6 +949,11 @@ LaserMapping::LaserMapping(ros::NodeHandle &nh) {
     double epsi[23] = {0.001};
     fill(epsi, epsi+23, 0.001);
     kf.init_dyn_share(get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
+    state_point = state_ikfom();
+    kf.change_x(state_point);
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::cov initial_covariance =
+            esekfom::esekf<state_ikfom, 12, input_ikfom>::cov::Identity();
+    kf.change_P(initial_covariance);
 
     /*** debug record ***/
     std::string pos_log_dir;
@@ -923,13 +994,28 @@ LaserMapping::LaserMapping(ros::NodeHandle &nh) {
             ("/path", pub_path_queue_size);
 
     if (locmode) {
-        ikdtree.set_downsample_param(filter_size_map_min);
+        ikdtree->set_downsample_param(filter_size_map_min);
         load_pcd_map();
     }
 }
 
 LaserMapping::~LaserMapping() {
-    fclose(fp);
+    sub_pcl.shutdown();
+    sub_imu.shutdown();
+    pubLaserCloudFull.shutdown();
+    pubLaserCloudFull_body.shutdown();
+    pubLaserCloudLidar.shutdown();
+    pubLaserCloudEffect.shutdown();
+    pubLaserCloudMap.shutdown();
+    pubOdomAftMapped.shutdown();
+    pubPath.shutdown();
+    p_imu.reset();
+    p_pre.reset();
+    ikdtree.reset();
+    if (fp != nullptr) {
+        fclose(fp);
+        fp = nullptr;
+    }
     // fout_pre.close();
     // fout_out.close();
     // fout_dbg.close();
@@ -1031,24 +1117,24 @@ void LaserMapping::spinOnce() {
         t1 = omp_get_wtime();
         feats_down_size = feats_down_body->points.size();
         /*** initialize the map kdtree ***/
-        if(ikdtree.Root_Node == nullptr)
+        if(ikdtree->Root_Node == nullptr)
         {
             if (locmode)
                 ROS_WARN("ikdtree should have been initialized ealier in locmode!");
             if(feats_down_size > 5)
             {
-                ikdtree.set_downsample_param(filter_size_map_min);
+                ikdtree->set_downsample_param(filter_size_map_min);
                 feats_down_world->resize(feats_down_size);
                 for(int i = 0; i < feats_down_size; i++)
                 {
                     pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
                 }
-                ikdtree.Build(feats_down_world->points);
+                ikdtree->Build(feats_down_world->points);
             }
             return;
         }
-        int featsFromMapNum = ikdtree.validnum();
-        kdtree_size_st = ikdtree.size();
+        int featsFromMapNum = ikdtree->validnum();
+        kdtree_size_st = ikdtree->size();
         
         // cout<<"[ mapping ]: In num: "<<feats_undistort->points.size()<<" downsamp "<<feats_down_size<<" Map num: "<<featsFromMapNum<<"effect num:"<<effct_feat_num<<endl;
 
@@ -1070,10 +1156,10 @@ void LaserMapping::spinOnce() {
 
         if (showmap) // If you need to visualize the map, change to "if(1)"
         {  // This can drastically slow down the program.
-            PointVector ().swap(ikdtree.PCL_Storage);
-            ikdtree.flatten(ikdtree.Root_Node, ikdtree.PCL_Storage, NOT_RECORD);
+            PointVector ().swap(ikdtree->PCL_Storage);
+            ikdtree->flatten(ikdtree->Root_Node, ikdtree->PCL_Storage, NOT_RECORD);
             featsFromMap->clear();
-            featsFromMap->points = ikdtree.PCL_Storage;
+            featsFromMap->points = ikdtree->PCL_Storage;
             publish_map(pubLaserCloudMap);
         }
 
@@ -1120,7 +1206,7 @@ void LaserMapping::spinOnce() {
         if (runtime_pos_log)
         {
             frame_num ++;
-            kdtree_size_end = ikdtree.size();
+            kdtree_size_end = ikdtree->size();
             aver_time_consu = aver_time_consu * (frame_num - 1) / frame_num + (t5 - t0) / frame_num;
             aver_time_icp = aver_time_icp * (frame_num - 1)/frame_num + (t_update_end - t_update_start) / frame_num;
             aver_time_match = aver_time_match * (frame_num - 1)/frame_num + (match_time)/frame_num;
